@@ -18,7 +18,7 @@ from datetime import date, datetime, time
 from hashlib import sha256
 from typing import List, Optional, Sequence, Tuple
 
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from apps.database import Base, engine
@@ -133,6 +133,7 @@ def save_geometry(
     ors_geojson: dict,
     waypoints: Sequence[Sequence[float]],
     schedule_id: Optional[int] = None,
+    legs_override: Optional[List[List[LatLng]]] = None,
 ) -> Optional[RouteGeometry]:
     """Persist a successful ORS result, reusing the row if another request won the race."""
     if db is None:
@@ -152,7 +153,9 @@ def save_geometry(
         legs_from_props = props.get("legs")
 
         latlngs = _latlngs_from_geojson(ors_geojson)
-        if legs_from_props:
+        if legs_override:
+            legs = legs_override
+        elif legs_from_props:
             legs = [[(float(pt[1]), float(pt[0])) for pt in leg] for leg in legs_from_props]
         else:
             legs = split_route_into_legs(latlngs, waypoints) if latlngs else None
@@ -172,6 +175,18 @@ def save_geometry(
         db.commit()
         db.refresh(row)
         return row
+    except IntegrityError:
+        # Another concurrent request inserted the same chain_hash first; reuse it cleanly.
+        db.rollback()
+        try:
+            return (
+                db.query(RouteGeometry)
+                .filter(RouteGeometry.chain_hash == key)
+                .first()
+            )
+        except SQLAlchemyError:
+            db.rollback()
+            return None
     except SQLAlchemyError as exc:  # losing the cache is fine; the response is not
         db.rollback()
         print(f"[route-geometry] cache write skipped: {exc}")
@@ -367,6 +382,79 @@ def split_route_into_legs(
 
 
 # ---------------------------------------------------------------------------
+# Per-leg road rerouting helpers (stop pins never move)
+# ---------------------------------------------------------------------------
+
+def build_routing_chain(
+    waypoints: Sequence[LatLng], via_points: Optional[Sequence[dict]]
+) -> Tuple[List[LatLng], List[int]]:
+    """Insert per-leg via points between consecutive stop waypoints.
+
+    Returns the full routing chain and, for each stop-to-stop leg, how many
+    router hops it spans (1 if default, 2 if dragged onto another road).
+    """
+    by_leg = {}
+    for v in via_points or []:
+        by_leg.setdefault(int(v["leg"]), []).append((float(v["lat"]), float(v["lng"])))
+
+    chain: List[LatLng] = [tuple(waypoints[0])] if waypoints else []
+    groups: List[int] = []
+    for k in range(len(waypoints) - 1):
+        vias = by_leg.get(k, [])
+        chain.extend(vias)
+        chain.append(tuple(waypoints[k + 1]))
+        groups.append(len(vias) + 1)
+    return chain, groups
+
+
+def merge_chain_legs(legs, group_sizes: Sequence[int]):
+    """Merge router hops back into 1:1 stop-to-stop legs."""
+    if not legs or not group_sizes:
+        return legs
+    if len(legs) == len(group_sizes):
+        return legs
+    if len(legs) != sum(group_sizes):
+        return None
+    merged = []
+    i = 0
+    for size in group_sizes:
+        combined = []
+        for leg in legs[i:i + size]:
+            for pt in leg:
+                if not combined or list(combined[-1]) != list(pt):
+                    combined.append(pt)
+        merged.append(combined)
+        i += size
+    return merged
+
+
+def merge_chain_leg_roads(leg_roads, group_sizes: Sequence[int]) -> List[List[str]]:
+    if not isinstance(leg_roads, list):
+        return []
+    cleaned = [
+        [str(r) for r in leg if isinstance(r, str) and r.strip()]
+        if isinstance(leg, list)
+        else []
+        for leg in leg_roads
+    ]
+    if not group_sizes or len(cleaned) == len(group_sizes):
+        return cleaned
+    if len(cleaned) != sum(group_sizes):
+        return []
+    merged: List[List[str]] = []
+    i = 0
+    for size in group_sizes:
+        roads: List[str] = []
+        for leg in cleaned[i:i + size]:
+            for name in leg:
+                if not roads or roads[-1].lower() != name.lower():
+                    roads.append(name)
+        merged.append(roads)
+        i += size
+    return merged
+
+
+# ---------------------------------------------------------------------------
 # Schedule payload (shared read model for mobile)
 # ---------------------------------------------------------------------------
 
@@ -489,61 +577,31 @@ def build_schedule_route(db: Session, schedule, apply_statuses=None) -> dict:
         )
         return payload
 
-    coordinates = [[lng, lat] for (lat, lng) in waypoints]
+    # Apply per-leg road via points if the admin dragged a stop-to-stop segment.
+    from apps.services.route_adjustments import get_via_points
+
+    via_points = get_via_points(db, schedule.id, _schedule_stops(schedule))
+    chain, groups = build_routing_chain(waypoints, via_points)
+
+    coordinates = [[lng, lat] for (lat, lng) in chain]
     key = chain_hash(coordinates)
     cached = get_cached_geometry(db, key)
 
+    ors_geojson = None
     if cached is not None:
         try:
-            cached_feature = _feature_from_geojson(json.loads(cached.ors_response)) or {}
-            cached_props = cached_feature.get("properties") or {}
-            payload["geometry"] = cached_feature.get("geometry")
-            payload["legs"] = json.loads(cached.legs) if cached.legs else None
-            raw_leg_roads = cached_props.get("leg_roads")
-            if isinstance(raw_leg_roads, list):
-                payload["leg_roads"] = [
-                    [str(r) for r in leg if isinstance(r, str) and r.strip()]
-                    if isinstance(leg, list)
-                    else []
-                    for leg in raw_leg_roads
-                ]
-            payload["distance_meters"] = cached.distance_meters
-            payload["duration_seconds"] = cached.duration_seconds
+            ors_geojson = json.loads(cached.ors_response)
         except (TypeError, ValueError):
-            # Corrupt row: drop it so the fresh result can be cached.
             try:
                 db.delete(cached)
                 db.commit()
             except SQLAlchemyError:
                 db.rollback()
             cached = None
+            ors_geojson = None
 
-    # Older cache rows may hold geometry without stop-to-stop legs, or legs
-    # that do not line up 1:1 with the waypoint chain. Split it locally instead
-    # of spending another Directions request.
-    if (
-        cached is not None
-        and payload.get("geometry")
-        and (
-            not payload.get("legs")
-            or len(payload["legs"]) != len(waypoints) - 1
-        )
-    ):
-        latlngs = [
-            (float(c[1]), float(c[0]))
-            for c in payload["geometry"].get("coordinates", [])
-            if len(c) >= 2
-        ]
-        legs = split_route_into_legs(latlngs, waypoints) if latlngs else None
-        if legs:
-            payload["legs"] = _legs_to_geojson(legs)
-            try:
-                cached.legs = json.dumps(payload["legs"])
-                db.commit()
-            except SQLAlchemyError:
-                db.rollback()
-
-    if cached is None:
+    is_fresh = False
+    if ors_geojson is None:
         try:
             ors_geojson = fetch_osrm_geojson(coordinates)
         except RoutingUnavailable as exc:
@@ -552,31 +610,58 @@ def build_schedule_route(db: Session, schedule, apply_statuses=None) -> dict:
                 f"could not be reached ({exc}). Stops are still shown."
             )
             return payload
+        is_fresh = True
 
-        feature = _feature_from_geojson(ors_geojson) or {}
-        props = feature.get("properties") or {}
-        legs_from_props = props.get("legs")
+    feature = _feature_from_geojson(ors_geojson) or {}
+    props = feature.get("properties") or {}
+    payload["geometry"] = feature.get("geometry")
+    expected_legs = len(waypoints) - 1
 
-        latlngs = _latlngs_from_geojson(ors_geojson)
-        if legs_from_props:
-            legs = [[(float(pt[1]), float(pt[0])) for pt in leg] for leg in legs_from_props]
-        else:
-            legs = split_route_into_legs(latlngs, waypoints) if latlngs else None
+    if cached is not None and cached.legs:
+        try:
+            row_legs = json.loads(cached.legs)
+        except (TypeError, ValueError):
+            row_legs = None
+        if isinstance(row_legs, list) and len(row_legs) == expected_legs:
+            payload["legs"] = row_legs
 
-        payload["geometry"] = feature.get("geometry")
-        payload["legs"] = _legs_to_geojson(legs) if legs else None
-        raw_leg_roads = props.get("leg_roads")
-        if isinstance(raw_leg_roads, list):
-            payload["leg_roads"] = [
-                [str(r) for r in leg if isinstance(r, str) and r.strip()]
-                if isinstance(leg, list)
-                else []
-                for leg in raw_leg_roads
-            ]
-        summary = props.get("summary") or {}
-        payload["distance_meters"] = _int_or_none(summary.get("distance"))
-        payload["duration_seconds"] = _int_or_none(summary.get("duration"))
-        save_geometry(db, key, ors_geojson, waypoints, schedule_id=schedule.id)
+    stop_legs = None
+    if not payload.get("legs"):
+        raw_legs = props.get("legs")
+        if raw_legs:
+            try:
+                latlng_legs = [[(float(pt[1]), float(pt[0])) for pt in leg] for leg in raw_legs]
+            except (TypeError, ValueError, IndexError):
+                latlng_legs = None
+            stop_legs = merge_chain_legs(latlng_legs, groups) if latlng_legs else None
+        if not stop_legs or len(stop_legs) != expected_legs:
+            latlngs = _latlngs_from_geojson(ors_geojson)
+            stop_legs = split_route_into_legs(latlngs, waypoints) if latlngs else None
+        if stop_legs:
+            payload["legs"] = _legs_to_geojson(stop_legs)
+            if cached is not None:
+                try:
+                    cached.legs = json.dumps(payload["legs"])
+                    db.commit()
+                except SQLAlchemyError:
+                    db.rollback()
+
+    payload["leg_roads"] = merge_chain_leg_roads(props.get("leg_roads"), groups)
+
+    summary = props.get("summary") or {}
+    payload["distance_meters"] = (
+        cached.distance_meters if cached is not None and cached.distance_meters is not None
+        else _int_or_none(summary.get("distance"))
+    )
+    payload["duration_seconds"] = (
+        cached.duration_seconds if cached is not None and cached.duration_seconds is not None
+        else _int_or_none(summary.get("duration"))
+    )
+
+    if is_fresh:
+        save_geometry(
+            db, key, ors_geojson, chain, schedule_id=schedule.id, legs_override=stop_legs
+        )
 
     payload["is_segmented"] = bool(payload.get("legs") or payload.get("geometry"))
     if not payload["is_segmented"] and len(waypoints) >= 2:
