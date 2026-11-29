@@ -124,15 +124,22 @@ def _serialize_user(user: User) -> dict:
     }
 
 
+MANAGEABLE_ROLES = ("citizen", "collector")
+
+
+def _is_manageable_user(user: Optional[User]) -> bool:
+    return bool(user and (user.role or "").strip().lower() in MANAGEABLE_ROLES)
+
+
 @router.get("/{user_id}", response_model=UserResponse)
 def get_user(
     user_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_admin)
 ):
-    """Get a specific user by ID."""
+    """Get a specific citizen or collector user by ID."""
     user = get_user_by_id(db, user_id)
-    if not user:
+    if not _is_manageable_user(user):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found"
@@ -146,7 +153,12 @@ def create_new_user(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_admin)
 ):
-    """Create a new user."""
+    """Create a new citizen or collector user."""
+    if (user_data.role or "").strip().lower() not in MANAGEABLE_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only citizen and collector accounts can be created in User Management."
+        )
     user = create_user(db, user_data.model_dump())
     if not user:
         raise HTTPException(
@@ -163,7 +175,18 @@ def update_existing_user(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_admin)
 ):
-    """Update an existing user."""
+    """Update an existing citizen or collector user."""
+    existing = get_user_by_id(db, user_id)
+    if not _is_manageable_user(existing):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found"
+        )
+    if user_data.role is not None and user_data.role.strip().lower() not in MANAGEABLE_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Role must be either citizen or collector."
+        )
     user = update_user(db, user_id, user_data.model_dump(exclude_unset=True))
     if not user:
         raise HTTPException(
@@ -178,7 +201,13 @@ def delete_existing_user(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_admin)
 ):
-    """Delete a user."""
+    """Delete a citizen or collector user."""
+    existing = get_user_by_id(db, user_id)
+    if not _is_manageable_user(existing):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found"
+        )
     user = delete_user(db, user_id)
     if not user:
         raise HTTPException(

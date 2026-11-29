@@ -4,6 +4,9 @@ from typing import Optional
 from apps.models.user import User
 from apps.utils.password import hash_password
 
+MANAGEABLE_ROLES = ("citizen", "collector")
+
+
 def get_users(
     db: Session,
     skip: int = 0,
@@ -11,13 +14,18 @@ def get_users(
     search: Optional[str] = None,
     role: Optional[str] = None
 ):
-    """Get users with pagination, search, and role filtering.
+    """Get citizen and collector users with pagination, search, and role filtering.
+    Admin accounts are excluded from User Management.
     Only selects essential columns for list performance.
     """
-    query = db.query(User).options(
-        load_only(User.id, User.fullname, User.email, User.phone, User.barangay, User.role, User.is_active, User.created_at)
+    query = (
+        db.query(User)
+        .options(
+            load_only(User.id, User.fullname, User.email, User.phone, User.barangay, User.role, User.is_active, User.created_at)
+        )
+        .filter(func.lower(User.role).in_(MANAGEABLE_ROLES))
     )
-    
+
     if search:
         query = query.filter(
             or_(
@@ -26,21 +34,29 @@ def get_users(
                 User.phone.ilike(f"%{search}%")
             )
         )
-    
+
+    role_counts_rows = (
+        db.query(func.lower(User.role), func.count(User.id))
+        .filter(func.lower(User.role).in_(MANAGEABLE_ROLES))
+        .group_by(func.lower(User.role))
+        .all()
+    )
+    counts = {"citizen": 0, "collector": 0, "total": 0}
+    for r_name, cnt in role_counts_rows:
+        key = (r_name or "citizen").lower()
+        if key in MANAGEABLE_ROLES:
+            counts[key] += int(cnt)
+            counts["total"] += int(cnt)
+
     if role:
-        query = query.filter(User.role == role)
-    
+        normalized_role = role.strip().lower()
+        if normalized_role not in MANAGEABLE_ROLES:
+            return {"users": [], "total": 0, "role_counts": counts}
+        query = query.filter(func.lower(User.role) == normalized_role)
+
     total = query.count()
     users = query.order_by(User.id.asc()).offset(skip).limit(limit).all()
 
-    # Global role counts for dashboard stat cards
-    role_rows = db.query(User.role, func.count(User.id)).group_by(User.role).all()
-    counts = {"admin": 0, "citizen": 0, "collector": 0, "total": 0}
-    for r_name, cnt in role_rows:
-        key = (r_name or "citizen").lower()
-        counts[key] = counts.get(key, 0) + int(cnt)
-        counts["total"] += int(cnt)
-    
     return {"users": users, "total": total, "role_counts": counts}
 
 
